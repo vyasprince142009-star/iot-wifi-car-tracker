@@ -1,0 +1,9 @@
+{
+  "rules": {
+    ".read": true,
+    ".write": true,
+    "car": {
+      "history": { ".indexOn": ["ts"] }
+    }
+  }
+}

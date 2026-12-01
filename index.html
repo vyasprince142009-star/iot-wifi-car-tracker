@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Car tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+<style>
+  :root { --ok:#1b7f3b; --okbg:#e6f4ea; --bad:#b3261e; --badbg:#fdecea; --ink:#1d2430; --line:#d9dde3; --mute:#5b6472; --accent:#1a56db; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 system-ui, Segoe UI, Arial, sans-serif; color:var(--ink); }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:10px 14px; background:#14213d; color:#fff; }
+  header h1 { margin:0; font-size:18px; font-weight:700; }
+  #clock { font-size:14px; opacity:.9; }
+  #bar { padding:10px 14px; background:var(--okbg); color:var(--ok); font-weight:600; border-bottom:1px solid var(--line); }
+  #bar.out { background:var(--badbg); color:var(--bad); }
+  #alarm { display:none; padding:12px 14px; background:var(--bad); color:#fff; font-weight:700; align-items:center; gap:12px; flex-wrap:wrap; }
+  #alarm.on { display:flex; animation: flash 1s steps(2,start) infinite; }
+  #alarm button { padding:6px 14px; font-size:15px; font-weight:700; cursor:pointer; }
+  @media (prefers-reduced-motion: reduce) { #alarm.on { animation:none; } }
+  @keyframes flash { to { background:#7a1511; } }
+  #err { display:none; padding:8px 14px; background:#fff4e5; color:#7a4b00; font-size:14px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px; padding:10px 14px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:#fafbfc; }
+  .card small { display:block; color:var(--mute); font-size:12px; }
+  .card b { font-size:16px; word-break:break-word; }
+  .card b.bad { color:var(--bad); } .card b.good { color:var(--ok); }
+  .panel { padding:8px 14px; display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; font-size:14px; border-top:1px solid var(--line); }
+  .panel input[type=number] { width:80px; padding:5px 8px; font-size:14px; }
+  .panel input[type=datetime-local] { padding:4px 6px; font-size:14px; }
+  .panel button { padding:5px 12px; font-size:14px; cursor:pointer; }
+  button.tab { border:1px solid var(--accent); background:#fff; color:var(--accent); font-weight:600; }
+  button.tab.active { background:var(--accent); color:#fff; }
+  #map { height:55vh; min-height:320px; }
+  #sliderBox { display:none; padding:8px 14px; border-top:1px solid var(--line); font-size:14px; }
+  #sliderBox input { width:100%; }
+  #summary { padding:8px 14px; font-size:14px; color:var(--mute); }
+  #tblWrap { max-height:340px; overflow:auto; margin:0 14px 16px; border:1px solid var(--line); border-radius:8px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { padding:6px 8px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { position:sticky; top:0; background:#eef1f5; }
+  tbody tr { cursor:pointer; } tbody tr:hover { background:#f3f7ff; } tbody tr.sel { background:#fff1d6; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Car tracker: live location and history</h1>
+  <div id="clock">Now (IST): ...</div>
+</header>
+<div id="bar">Waiting for data...</div>
+<div id="alarm"><span id="alarmText">ALERT: the car is outside the fence.</span><button onclick="stopAlarm(true)">Stop alarm</button></div>
+<div id="err"></div>
+
+<div class="cards">
+  <div class="card"><small>Latitude</small><b id="cLat">-</b></div>
+  <div class="card"><small>Longitude</small><b id="cLon">-</b></div>
+  <div class="card"><small>Speed</small><b id="cSpeed">-</b></div>
+  <div class="card"><small>Last update (IST)</small><b id="cTime">-</b></div>
+  <div class="card"><small>Data age</small><b id="cAge">-</b></div>
+  <div class="card"><small>Distance from fence center</small><b id="cFence">-</b></div>
+  <div class="card"><small>Fence status</small><b id="cState">-</b></div>
+</div>
+
+<div class="panel">
+  <button id="tabLive" class="tab active" onclick="setMode('live')">Live</button>
+  <button id="tabHist" class="tab" onclick="setMode('history')">History</button>
+  <span id="liveHint">Showing the latest 200 points. Click the line or a dot for its time and coordinates.</span>
+</div>
+
+<div class="panel" id="histPanel" style="display:none">
+  <label>From (IST) <input type="datetime-local" id="fromDt"></label>
+  <label>To (IST) <input type="datetime-local" id="toDt"></label>
+  <button onclick="loadHistory()"><b>Show path</b></button>
+  <button onclick="quick('today')">Today</button>
+  <button onclick="quick('yesterday')">Yesterday</button>
+  <button onclick="quick('hour')">Last 1 hour</button>
+  <button onclick="quick('day')">Last 24 hours</button>
+</div>
+
+<div class="panel">
+  <label>Fence radius (m) <input id="rad" type="number" min="10" value="500"></label>
+  <button onclick="setRadius()">Save radius</button>
+  <button id="fenceBtn" onclick="toggleFenceEdit()">Place fence by tapping map: off</button>
+  <button id="soundBtn" onclick="toggleSound()">Sound: on</button>
+  <button onclick="downloadCsv()">Download data (CSV)</button>
+</div>
+
+<div id="map"></div>
+<div id="sliderBox">
+  <input type="range" id="slider" min="0" max="0" value="0" oninput="showPoint(+this.value)">
+  <div id="sliderInfo">Drag the slider to move along the path.</div>
+</div>
+<div id="summary"></div>
+<div id="tblWrap">
+  <table>
+    <thead><tr><th>#</th><th>Date and time (IST)</th><th>Latitude</th><th>Longitude</th><th>Speed (km/h)</th></tr></thead>
+    <tbody id="tbody"></tbody>
+  </table>
+</div>
+
+<script>
+/* ================== SETTINGS: CHANGE ONLY THESE 3 LINES ================== */
+const FIREBASE_URL = "https://YOUR-PROJECT-default-rtdb.firebaseio.com"; // your Firebase database URL (no slash at the end)
+const MAP_STYLE    = "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json?key=YOUR_CARTO_KEY"; // CARTO style URL, or "" for OpenStreetMap
+const START_CENTER = [21.1702, 72.8311];      // fence center used until you tap the map
+/* ========================================================================== */
+
+firebase.initializeApp({ databaseURL: FIREBASE_URL });
+const db = firebase.database();
+
+let CENTER = START_CENTER;
+let RADIUS = 500;
+let last = null, state = null;
+
+const map = L.map('map', { preferCanvas: true }).setView(CENTER, 15);
+
+/* Map background: CARTO vector style if available, otherwise OpenStreetMap tiles.
+   If the CARTO map fails to load, it switches to OpenStreetMap by itself. */
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' });
+let base = null, usedOsm = false;
+function useOsm() {
+  if (usedOsm) return;
+  usedOsm = true;
+  if (base) { try { map.removeLayer(base); } catch (e) {} }
+  osm.addTo(map); base = osm;
+}
+if (MAP_STYLE && typeof L.maplibreGL === 'function') {
+  try {
+    base = L.maplibreGL({ style: MAP_STYLE, attribution: '&copy; OpenStreetMap contributors &copy; CARTO' });
+    base.addTo(map);
+    const gl = base.getMaplibreMap();
+    gl.on('error', function (e) {
+      const st = e && e.error && e.error.status;
+      if (st === 401 || st === 403 || !gl.isStyleLoaded()) useOsm();
+    });
+    setTimeout(function () { if (!gl.isStyleLoaded()) useOsm(); }, 8000);
+  } catch (e) { useOsm(); }
+} else {
+  useOsm();
+}
+
+const fence  = L.circle(CENTER, { radius: RADIUS, color: '#b3261e', fillOpacity: 0.08 }).addTo(map);
+const marker = L.marker(CENTER).addTo(map);
+
+function showError(msg) {
+  const e = document.getElementById('err');
+  e.textContent = msg; e.style.display = 'block';
+}
+function $(id) { return document.getElementById(id); }
+
+function dist(a, b, c, d) {            // Haversine distance in metres
+  const R = 6371000, r = x => x * Math.PI / 180;
+  const h = Math.sin(r(c - a) / 2) ** 2 +
+            Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+/* ---------- Indian Standard Time (IST, UTC+05:30) helpers ---------- */
+const IST = 'Asia/Kolkata';
+const fmtFull = new Intl.DateTimeFormat('en-IN', { timeZone: IST, day: '2-digit', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
+const fmtDay  = new Intl.DateTimeFormat('en-CA', { timeZone: IST });
+const fmtClock = new Intl.DateTimeFormat('en-GB', { timeZone: IST, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+const fmtParts = new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+function fmtIST(ms) {
+  if (!ms) return 'time unknown';
+  return fmtFull.format(new Date(ms)).replace(/\b(am|pm)\b/i, m => m.toUpperCase()) + ' IST';
+}
+function istLocal(ms) {                // value for a datetime-local box, in IST
+  const p = {}; fmtParts.formatToParts(new Date(ms)).forEach(x => p[x.type] = x.value);
+  return p.year + '-' + p.month + '-' + p.day + 'T' + p.hour + ':' + p.minute;
+}
+function parseIST(v, end) {            // "2026-10-26T14:30" typed as IST -> milliseconds
+  if (v.length === 16) v += end ? ':59.999' : ':00';
+  return new Date(v + '+05:30').getTime();
+}
+
+/* ---------- Alarm sound (plays in the browser while the car is outside) ---------- */
+let audioCtx = null, alarmTimer = null, muted = false, soundOn = true, hi = false;
+
+function unlockAudio() {               // browsers only allow sound after a tap or click
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) {}
+}
+document.addEventListener('click', unlockAudio);
+document.addEventListener('touchstart', unlockAudio);
+
+function tone(freq, ms) {
+  if (!audioCtx || audioCtx.state !== 'running') return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = 'square'; o.frequency.value = freq; g.gain.value = 0.15;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + ms / 1000);
+}
+
+function startAlarm() {
+  if (alarmTimer) return;
+  alarmTimer = setInterval(function () {
+    if (muted || !soundOn) return;
+    hi = !hi; tone(hi ? 880 : 660, 350);   // two-tone siren
+  }, 500);
+}
+
+function stopAlarm(byUser) {
+  if (byUser) {
+    muted = true;
+    $('alarmText').textContent = 'Alarm silenced. The car is still outside the fence.';
+    return;
+  }
+  clearInterval(alarmTimer); alarmTimer = null;
+}
+
+function toggleSound() {
+  soundOn = !soundOn;
+  $('soundBtn').textContent = 'Sound: ' + (soundOn ? 'on' : 'off');
+  unlockAudio();
+}
+
+function showAlarm(on) {
+  const a = $('alarm');
+  a.className = on ? 'on' : '';
+  document.title = on ? 'ALERT - car outside fence' : 'Car tracker';
+  if (on && !muted) {
+    const ready = audioCtx && audioCtx.state === 'running';
+    $('alarmText').textContent = ready
+      ? 'ALERT: the car is outside the fence.'
+      : 'ALERT: the car is outside the fence. Tap anywhere on the page to turn the sound on.';
+  }
+}
+
+function check() {
+  if (!last) return;
+  const d = dist(last.lat, last.lon, CENTER[0], CENTER[1]);
+  const now = d > RADIUS ? 'OUTSIDE' : 'INSIDE';
+  const bar = $('bar');
+  bar.className = now === 'OUTSIDE' ? 'out' : '';
+  bar.textContent = last.speed + ' km/h | ' + Math.round(d) + ' m from fence center | ' + now;
+  $('cFence').textContent = Math.round(d) + ' m (radius ' + RADIUS + ' m)';
+  $('cState').textContent = now;
+  $('cState').className = now === 'OUTSIDE' ? 'bad' : 'good';
+  if (now === 'OUTSIDE') {
+    if (state !== 'OUTSIDE') muted = false;   // a new exit always sounds again
+    showAlarm(true);
+    startAlarm();
+  } else {
+    if (state === 'OUTSIDE') tone(1200, 250); // short beep: back inside
+    showAlarm(false);
+    stopAlarm(false);
+    muted = false;
+  }
+  state = now;
+}
+
+/* ---------- Fence ---------- */
+let fenceEdit = false;
+db.ref('car/fence').on('value', s => {
+  const f = s.val(); if (!f) return;
+  CENTER = [f.lat, f.lon]; RADIUS = f.radius;
+  fence.setLatLng(CENTER); fence.setRadius(RADIUS);
+  $('rad').value = RADIUS;
+  state = null;                         // no false alert when the fence changes
+  check();
+}, err => showError('Cannot read the database: ' + err.message));
+
+function toggleFenceEdit() {
+  fenceEdit = !fenceEdit;
+  $('fenceBtn').textContent = 'Place fence by tapping map: ' + (fenceEdit ? 'ON (tap the map now)' : 'off');
+}
+map.on('click', e => {
+  if (!fenceEdit) return;
+  db.ref('car/fence').set({ lat: e.latlng.lat, lon: e.latlng.lng, radius: RADIUS });
+  fenceEdit = false;
+  $('fenceBtn').textContent = 'Place fence by tapping map: off';
+});
+function setRadius() {
+  const r = Number($('rad').value);
+  if (r >= 10) db.ref('car/fence').set({ lat: CENTER[0], lon: CENTER[1], radius: r });
+}
+
+/* ---------- Path, points, slider and table (shared by Live and History) ---------- */
+let mode = 'live';
+const liveLayer = L.layerGroup().addTo(map);
+const histLayer = L.layerGroup();
+const livePts = [], histPts = [];
+let view = { pts: livePts };
+const livePoly = L.polyline([], { color: '#1a56db', weight: 4, bubblingMouseEvents: false }).addTo(liveLayer);
+let histPoly = null;
+const hl = L.circleMarker(CENTER, { radius: 10, color: '#e65100', weight: 3, fillOpacity: 0, interactive: false });
+
+function nearest(latlng, pts) {
+  let b = -1, bd = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const dx = pts[i].lat - latlng.lat, dy = pts[i].lon - latlng.lng, d = dx * dx + dy * dy;
+    if (d < bd) { bd = d; b = i; }
+  }
+  return b;
+}
+livePoly.on('click', e => showPoint(nearest(e.latlng, view.pts)));
+
+function popupHtml(p, i, n) {
+  return '<b>' + fmtIST(p.ts) + '</b><br>Latitude: ' + p.lat.toFixed(6) + '<br>Longitude: ' + p.lon.toFixed(6) +
+         '<br>Speed: ' + (p.speed || 0) + ' km/h<br>Point ' + (i + 1) + ' of ' + n;
+}
+
+function showPoint(i) {
+  const p = view.pts[i]; if (!p) return;
+  const ll = L.latLng(p.lat, p.lon);
+  hl.setLatLng(ll); if (!map.hasLayer(hl)) hl.addTo(map);
+  L.popup().setLatLng(ll).setContent(popupHtml(p, i, view.pts.length)).openOn(map);
+  if (!map.getBounds().contains(ll)) map.panTo(ll);
+  $('slider').value = i;
+  $('sliderInfo').textContent = 'Point ' + (i + 1) + ' of ' + view.pts.length + ': ' + fmtIST(p.ts) +
+    '  |  ' + p.lat.toFixed(6) + ', ' + p.lon.toFixed(6) + '  |  ' + (p.speed || 0) + ' km/h';
+  document.querySelectorAll('#tbody tr.sel').forEach(r => r.classList.remove('sel'));
+  const row = document.querySelector('#tbody tr[data-i="' + i + '"]');
+  if (row) { row.classList.add('sel'); row.scrollIntoView({ block: 'nearest' }); }
+}
+
+function dotMarker(p, i, layer) {
+  const m = L.circleMarker([p.lat, p.lon], { radius: 4, color: '#1a56db', weight: 1, fillColor: '#ffffff',
+    fillOpacity: 1, bubblingMouseEvents: false });
+  m.bindTooltip(fmtIST(p.ts));
+  m.on('click', () => showPoint(i));
+  m.addTo(layer);
+}
+
+function renderTable(rows) {
+  $('tbody').innerHTML = rows.map(r =>
+    '<tr data-i="' + r.i + '"><td>' + (r.i + 1) + '</td><td>' + fmtIST(r.p.ts) + '</td><td>' + r.p.lat.toFixed(6) +
+    '</td><td>' + r.p.lon.toFixed(6) + '</td><td>' + (r.p.speed || 0) + '</td></tr>').join('');
+}
+$('tbody').addEventListener('click', e => {
+  const tr = e.target.closest('tr'); if (tr) showPoint(+tr.dataset.i);
+});
+
+/* Live path: the latest 200 points, new points are added as they arrive */
+let tblTimer = null;
+function scheduleLiveTable() {
+  clearTimeout(tblTimer);
+  tblTimer = setTimeout(function () {
+    if (mode !== 'live') return;
+    const rows = [];
+    for (let j = livePts.length - 1; j >= 0 && rows.length < 30; j--) rows.push({ p: livePts[j], i: j });
+    renderTable(rows);
+    $('summary').textContent = 'Live: showing the newest 30 of ' + livePts.length + ' points. Click a row, the line or a dot.';
+  }, 200);
+}
+db.ref('car/history').limitToLast(200).on('child_added', s => {
+  const v = s.val(); if (!v || v.lat == null || v.lon == null) return;
+  const p = { ts: v.ts, lat: +v.lat, lon: +v.lon, speed: +v.speed || 0 };
+  livePts.push(p);
+  livePoly.addLatLng([p.lat, p.lon]);
+  dotMarker(p, livePts.length - 1, liveLayer);
+  scheduleLiveTable();
+});
+
+/* History: choose a period (IST) and draw the stored path */
+function setMode(m) {
+  mode = m;
+  map.closePopup(); if (map.hasLayer(hl)) map.removeLayer(hl);
+  $('tabLive').classList.toggle('active', m === 'live');
+  $('tabHist').classList.toggle('active', m === 'history');
+  $('histPanel').style.display = m === 'history' ? 'flex' : 'none';
+  $('liveHint').style.display = m === 'live' ? '' : 'none';
+  $('sliderBox').style.display = 'none';
+  if (m === 'live') {
+    map.removeLayer(histLayer); liveLayer.addTo(map);
+    view = { pts: livePts };
+    if (last) map.setView([last.lat, last.lon], Math.max(map.getZoom(), 15));
+    scheduleLiveTable();
+  } else {
+    map.removeLayer(liveLayer); histLayer.addTo(map);
+    view = { pts: histPts };
+    if (!$('fromDt').value) quick('today', true);
+    $('tbody').innerHTML = '';
+    $('summary').textContent = histPts.length ? '' : 'Choose a period and press Show path.';
+    if (histPts.length) drawHistory(true);
+  }
+}
+
+function quick(kind, noLoad) {
+  const now = Date.now(), day = istLocal(now).slice(0, 10);
+  let a, b;
+  if (kind === 'today') { a = day + 'T00:00'; b = day + 'T23:59'; }
+  else if (kind === 'yesterday') { const y = fmtDay.format(new Date(now - 86400000)); a = y + 'T00:00'; b = y + 'T23:59'; }
+  else if (kind === 'hour') { a = istLocal(now - 3600000); b = istLocal(now); }
+  else { a = istLocal(now - 86400000); b = istLocal(now); }
+  $('fromDt').value = a; $('toDt').value = b;
+  if (!noLoad) loadHistory();
+}
+
+function loadHistory() {
+  const a = parseIST($('fromDt').value, false), b = parseIST($('toDt').value, true);
+  if (!(a < b)) { $('summary').textContent = 'The From time must be before the To time.'; return; }
+  $('summary').textContent = 'Loading data from the database...';
+  db.ref('car/history').orderByChild('ts').startAt(a).endAt(b).limitToFirst(30000).once('value').then(snap => {
+    histPts.length = 0;
+    snap.forEach(c => {
+      const v = c.val();
+      if (v && v.lat != null && v.lon != null) histPts.push({ ts: v.ts, lat: +v.lat, lon: +v.lon, speed: +v.speed || 0 });
+    });
+    histPts.sort((x, y) => (x.ts || 0) - (y.ts || 0));
+    view = { pts: histPts };
+    drawHistory(false);
+  }).catch(err => { $('summary').textContent = ''; showError('Could not load history: ' + err.message); });
+}
+
+function fmtDuration(ms) {
+  const s = Math.round(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h + ' h ' + m + ' min';
+}
+
+function drawHistory(keepView) {
+  histLayer.clearLayers(); histPoly = null;
+  map.closePopup(); if (map.hasLayer(hl)) map.removeLayer(hl);
+  const n = histPts.length;
+  if (!n) {
+    $('sliderBox').style.display = 'none'; $('tbody').innerHTML = '';
+    $('summary').textContent = 'No data was stored in this period. (The tracker must be switched on and have a GPS fix.)';
+    return;
+  }
+  const ll = histPts.map(p => [p.lat, p.lon]);
+  histPoly = L.polyline(ll, { color: '#1a56db', weight: 4, bubblingMouseEvents: false }).addTo(histLayer);
+  histPoly.on('click', e => showPoint(nearest(e.latlng, histPts)));
+  const step = Math.max(1, Math.ceil(n / 1200));
+  for (let i = 0; i < n; i += step) dotMarker(histPts[i], i, histLayer);
+  const s = L.circleMarker(ll[0], { radius: 9, color: '#1b7f3b', fillColor: '#1b7f3b', fillOpacity: 0.9, bubblingMouseEvents: false })
+    .bindTooltip('Start: ' + fmtIST(histPts[0].ts)).on('click', () => showPoint(0)).addTo(histLayer);
+  const e = L.circleMarker(ll[n - 1], { radius: 9, color: '#b3261e', fillColor: '#b3261e', fillOpacity: 0.9, bubblingMouseEvents: false })
+    .bindTooltip('End: ' + fmtIST(histPts[n - 1].ts)).on('click', () => showPoint(n - 1)).addTo(histLayer);
+  if (!keepView) map.fitBounds(histPoly.getBounds(), { padding: [30, 30] });
+
+  let km = 0, vmax = 0;
+  for (let i = 1; i < n; i++) km += dist(histPts[i - 1].lat, histPts[i - 1].lon, histPts[i].lat, histPts[i].lon);
+  histPts.forEach(p => { if (p.speed > vmax) vmax = p.speed; });
+  const dur = (histPts[n - 1].ts && histPts[0].ts) ? fmtDuration(histPts[n - 1].ts - histPts[0].ts) : 'unknown';
+  $('summary').textContent = n + ' points | ' + fmtIST(histPts[0].ts) + '  to  ' + fmtIST(histPts[n - 1].ts) +
+    ' | duration ' + dur + ' | path length about ' + (km / 1000).toFixed(2) + ' km | max speed ' + vmax.toFixed(1) +
+    ' km/h' + (n >= 30000 ? ' | showing the first 30000 points, narrow the time range' : '');
+  $('slider').max = n - 1; $('slider').value = 0; $('sliderBox').style.display = 'block';
+  $('sliderInfo').textContent = 'Drag the slider to move along the path, or click the line, a dot or a row.';
+  const tstep = Math.max(1, Math.ceil(n / 1000)), rows = [];
+  for (let i = 0; i < n; i += tstep) rows.push({ p: histPts[i], i: i });
+  renderTable(rows);
+}
+
+/* ---------- Download the points on screen as a CSV file (opens in Excel) ---------- */
+function downloadCsv() {
+  const pts = view.pts;
+  if (!pts.length) { alert('There is no data on the screen to download.'); return; }
+  const lines = ['Date (IST),Time (IST),Latitude,Longitude,Speed (km/h),Timestamp (ms)'];
+  pts.forEach(p => {
+    const d = p.ts ? new Date(p.ts) : null;
+    lines.push([d ? fmtDay.format(d) : '', d ? fmtClock.format(d) : '', p.lat.toFixed(6), p.lon.toFixed(6), p.speed || 0, p.ts || ''].join(','));
+  });
+  const blob = new Blob([lines.join('\r\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'car-track-' + (mode === 'history' ? $('fromDt').value.slice(0, 10) : 'live') + '.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+/* ---------- Live location ---------- */
+db.ref('car/live').on('value', s => {
+  const v = s.val(); if (!v) return;
+  last = v;
+  marker.setLatLng([v.lat, v.lon]);
+  if (mode === 'live') map.panTo([v.lat, v.lon]);
+  $('cLat').textContent = Number(v.lat).toFixed(6);
+  $('cLon').textContent = Number(v.lon).toFixed(6);
+  $('cSpeed').textContent = (v.speed || 0) + ' km/h';
+  $('cTime').textContent = fmtIST(v.ts);
+  check();
+});
+
+/* Clock and "data age" refresh every second */
+setInterval(function () {
+  $('clock').textContent = 'Now (IST): ' + fmtFull.format(new Date()).replace(/\b(am|pm)\b/i, m => m.toUpperCase());
+  if (last && last.ts) {
+    const sec = Math.max(0, Math.round((Date.now() - last.ts) / 1000));
+    const t = sec < 60 ? sec + ' s ago' : sec < 3600 ? Math.floor(sec / 60) + ' min ago' : Math.floor(sec / 3600) + ' h ago';
+    $('cAge').textContent = t + (sec > 45 ? ' (tracker offline?)' : ' (live)');
+    $('cAge').className = sec > 45 ? 'bad' : 'good';
+  }
+}, 1000);
+
+if (FIREBASE_URL.indexOf('YOUR-PROJECT') !== -1)
+  showError('Set FIREBASE_URL at the top of this file to your own database address.');
+</script>
+</body>
+</html>
